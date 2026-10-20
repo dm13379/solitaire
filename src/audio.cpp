@@ -158,11 +158,16 @@ bool Audio::init() {
     spec.freq = kRate;
     spec.format = SDL_AUDIO_F32;
     spec.channels = 2;
-    stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, nullptr, nullptr);
+    stream_ = SDL_OpenAudioDeviceStream(SDL_AUDIO_DEVICE_DEFAULT_PLAYBACK, &spec, feed, this);
     if (!stream_) {
         SDL_Log("audio: %s", SDL_GetError());
         return false;
     }
+    // Until a stream has held data, SDL's requests leave out the resampler's
+    // lookahead, so the first sound would come up a few frames short (an
+    // audible tick). A little silence up front avoids that.
+    float primer[16] = {};
+    SDL_PutAudioStreamData(stream_, primer, sizeof(primer));
     SDL_ResumeAudioStreamDevice(stream_);
     return true;
 }
@@ -176,37 +181,42 @@ void Audio::shutdown() {
 
 void Audio::play(Sfx s) {
     if (muted_ || !stream_) return;
+    SDL_LockAudioStream(stream_);
     voices_.push_back(Voice{&clips_[static_cast<int>(s)], 0});
+    SDL_UnlockAudioStream(stream_);
 }
 
-void Audio::update() {
-    if (!stream_) return;
-
-    // Keep roughly 60 ms of audio queued without overshooting.
-    const int target = static_cast<int>(kRate * 0.06f);
-    int queuedFrames = SDL_GetAudioStreamQueued(stream_) / static_cast<int>(2 * sizeof(float));
-    int need = target - queuedFrames;
-    if (need <= 0) return;
-    need = std::min(need, kRate / 10);  // cap a single top-up at 100 ms
-
-    std::vector<float> out(static_cast<size_t>(need) * 2, 0.0f);
-    if (!muted_) {
-        for (auto& v : voices_) {
-            int avail = static_cast<int>(v.buf->size() - v.pos);
-            int frames = std::min(need, avail);
-            for (int i = 0; i < frames; ++i) {
-                float sample = (*v.buf)[v.pos + i];
-                out[i * 2 + 0] += sample;
-                out[i * 2 + 1] += sample;
-            }
-            v.pos += frames;
-        }
-        // Soft clip so overlapping effects never crack the output.
-        for (float& x : out) x = std::tanh(x);
+void Audio::setMuted(bool m) {
+    muted_ = m;
+    if (m && stream_) {
+        SDL_LockAudioStream(stream_);
+        voices_.clear();
+        SDL_UnlockAudioStream(stream_);
     }
-    voices_.erase(std::remove_if(voices_.begin(), voices_.end(),
-                                 [](const Voice& v) { return v.pos >= v.buf->size(); }),
-                  voices_.end());
+}
 
-    SDL_PutAudioStreamData(stream_, out.data(), static_cast<int>(out.size() * sizeof(float)));
+void SDLCALL Audio::feed(void* self, SDL_AudioStream* stream, int need, int) {
+    Audio* a = static_cast<Audio*>(self);
+    int frames = need / static_cast<int>(2 * sizeof(float));
+    if (a->voices_.empty() || frames <= 0) return;  // SDL pads any shortfall with silence
+
+    std::vector<float>& out = a->mix_;
+    out.assign(static_cast<size_t>(frames) * 2, 0.0f);
+    for (auto& v : a->voices_) {
+        int avail = static_cast<int>(v.buf->size() - v.pos);
+        int n = std::min(frames, avail);
+        for (int i = 0; i < n; ++i) {
+            float sample = (*v.buf)[v.pos + i];
+            out[i * 2 + 0] += sample;
+            out[i * 2 + 1] += sample;
+        }
+        v.pos += n;
+    }
+    // Soft clip so overlapping effects never crack the output.
+    for (float& x : out) x = std::tanh(x);
+    a->voices_.erase(std::remove_if(a->voices_.begin(), a->voices_.end(),
+                                    [](const Voice& v) { return v.pos >= v.buf->size(); }),
+                     a->voices_.end());
+
+    SDL_PutAudioStreamData(stream, out.data(), static_cast<int>(out.size() * sizeof(float)));
 }

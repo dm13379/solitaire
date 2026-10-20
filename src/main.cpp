@@ -40,6 +40,33 @@ bool inRect(float x, float y, const SDL_FRect& r) {
 }
 }  // namespace
 
+#ifdef __EMSCRIPTEN__
+// On the web an idle main loop is paused outright: even a tick that draws
+// nothing wakes the page, and the browser's frame pipeline, every vsync. SDL
+// still queues input while paused; these listeners resume the loop to handle
+// it, and to pick up viewport changes.
+static bool webPaused = false;
+
+EM_JS(void, webListenForWake, (), {
+    var wake = function() { _webWake(); };
+    ['pointerdown', 'pointermove', 'pointerup', 'pointercancel',
+     'touchstart', 'touchmove', 'touchend', 'touchcancel', 'keydown', 'keyup', 'wheel']
+        .forEach(function(t) { window.addEventListener(t, wake, {capture: true, passive: true}); });
+    window.addEventListener('resize', wake);
+    // A rotation can move the safe-area insets without changing the size.
+    if (window.screen && screen.orientation) screen.orientation.addEventListener('change', wake);
+    window.addEventListener('orientationchange', wake);
+    document.addEventListener('visibilitychange', wake);
+});
+
+extern "C" EMSCRIPTEN_KEEPALIVE void webWake() {
+    if (webPaused) {
+        webPaused = false;
+        emscripten_resume_main_loop();
+    }
+}
+#endif
+
 // Cards visually detached from the board: a drag-in-progress (follows the
 // pointer) or a card/run in flight (snap-back, auto-move, forced foundation).
 struct Lift {
@@ -67,6 +94,13 @@ struct App {
     Stats stats;
     Layout layout;
     float outW = 0, outH = 0;  // render-target size used for the current layout
+    bool vsync = false;        // web only: vsync is requested from the first iterate
+
+    // The board is static between inputs and animations, so frames are drawn
+    // only on demand: redrawing an unchanged board every vsync drains batteries.
+    bool dirty = true;      // something on screen changed since the last frame
+    bool idle = false;      // nothing was animating as of the last tick
+    bool blocking = false;  // native only: the loop waits for events between ticks
 
     Lift lift;
     bool won = false;
@@ -90,6 +124,12 @@ struct App {
 
     float nowSec() const { return SDL_GetTicks() / 1000.0f; }
 
+    // Something is moving on its own and needs a frame every vsync.
+    bool animating() const {
+        return dealing || drawing || (lift.active && !lift.followPointer) ||
+               (tutOpen ? tutT < 1 : tutT > 0);
+    }
+
     // pending pointer interaction
     bool havePress = false;
     PileKind pressKind = PileKind::Tableau;
@@ -102,7 +142,8 @@ struct App {
     // --- helpers ---
     // On the web the canvas follows the viewport via CSS, but SDL only learns
     // the new drawable size if we resize the window to match. Keep them synced
-    // each frame so the layout adapts to browser/orientation changes.
+    // each frame (a resize wakes an idle loop) so the layout adapts to
+    // browser/orientation changes.
     void syncWindow() {
 #ifdef __EMSCRIPTEN__
         int w = EM_ASM_INT({ return Math.floor(window.innerWidth); });
@@ -116,6 +157,7 @@ struct App {
     void refreshLayout() {
         int w = 0, h = 0;
         SDL_GetCurrentRenderOutputSize(sdl, &w, &h);
+        if (w != outW || h != outH) dirty = true;
         outW = (float)w;
         outH = (float)h;
         layout = computeLayout((float)w, (float)h, (int)game.waste.size());
@@ -492,11 +534,15 @@ struct App {
         if (lift.active && lift.followPointer) {
             lift.px = x;
             lift.py = y;
+            dirty = true;
             return;
         }
         if (havePress && !lift.active) {
             float d = std::hypot(x - pressX, y - pressY);
-            if (d > layout.cardW * 0.12f) beginDrag();
+            if (d > layout.cardW * 0.12f) {
+                beginDrag();
+                dirty = true;
+            }
         }
     }
 
@@ -661,11 +707,14 @@ struct App {
 
     void tick() {
         Uint64 now = SDL_GetTicks();
-        float dt = (now - lastTick) / 1000.0f;
+        // After an idle stretch (natively, possibly a long block on events), an
+        // animation starts from where it was rather than leaping ahead.
+        float dt = idle ? 0.0f : (now - lastTick) / 1000.0f;
         lastTick = now;
         if (dt > 0.1f) dt = 0.1f;
 
-        audio.update();
+        // Checked before stepping, so an animation's final frame is drawn too.
+        if (animating()) dirty = true;
 
         // Tutorial pop-in/out. Input gates on tutOpen so dismissal is instant; drawing
         // gates on tutT so the close-out still animates.
@@ -700,12 +749,23 @@ struct App {
         if (gameDirty && !lift.active && !dealing && !drawing && !won) {
             persist();
         }
-        draw();
+        if (dirty) {
+            refreshLayout();  // completions above (e.g. a snap-back) may change the waste count
+            draw();
+            dirty = false;
+        }
+        idle = !animating();
     }
 };
 
 // --- SDL callback entry points ---
 SDL_AppResult SDL_AppInit(void** appstate, int, char**) {
+#ifndef __EMSCRIPTEN__
+    // SDL's SIGINT/SIGTERM handlers only flag a quit for the next event pump,
+    // which never comes while an idle loop is blocked waiting (macOS). Keep
+    // the default action instead: SDL_AppQuit merely frees resources.
+    SDL_SetHint(SDL_HINT_NO_SIGNAL_HANDLERS, "1");
+#endif
     if (!SDL_Init(SDL_INIT_VIDEO | SDL_INIT_AUDIO)) {
         SDL_Log("SDL_Init: %s", SDL_GetError());
         return SDL_APP_FAILURE;
@@ -719,8 +779,8 @@ SDL_AppResult SDL_AppInit(void** appstate, int, char**) {
         SDL_Log("CreateWindowAndRenderer: %s", SDL_GetError());
         return SDL_APP_FAILURE;
     }
-    SDL_SetRenderVSync(app->sdl, 1);
 #ifndef __EMSCRIPTEN__
+    SDL_SetRenderVSync(app->sdl, 1);  // on the web this waits for SDL_AppIterate
     if (SDL_Surface* ic = SDL_CreateSurfaceFrom(kIconW, kIconH, SDL_PIXELFORMAT_RGBA32,
                                                 (void*)kIconRGBA, kIconW * 4)) {
         SDL_SetWindowIcon(app->window, ic);
@@ -735,6 +795,9 @@ SDL_AppResult SDL_AppInit(void** appstate, int, char**) {
     app->audio.setMuted(app->stats.muted);
     app->lastTick = SDL_GetTicks();
     app->syncWindow();
+#ifdef __EMSCRIPTEN__
+    webListenForWake();
+#endif
     // Resume a saved in-progress game if there is one; otherwise deal a fresh
     // game with the opening cascade.
     std::string saved = loadGame();
@@ -755,6 +818,23 @@ SDL_AppResult SDL_AppInit(void** appstate, int, char**) {
 
 SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
     App* app = static_cast<App*>(appstate);
+    // Any event may change what's on screen (input, window and render-target
+    // events alike) except the continuous streams below. Pointer motion
+    // matters only while dragging, which onPointerMove handles; the rest the
+    // game ignores (pen input arrives again as mouse events).
+    switch (event->type) {
+        case SDL_EVENT_MOUSE_MOTION:
+        case SDL_EVENT_FINGER_MOTION:
+        case SDL_EVENT_MOUSE_WHEEL:
+        case SDL_EVENT_PEN_MOTION:
+        case SDL_EVENT_PEN_AXIS:
+        case SDL_EVENT_PINCH_BEGIN:
+        case SDL_EVENT_PINCH_UPDATE:
+        case SDL_EVENT_PINCH_END:
+            break;
+        default:
+            app->dirty = true;
+    }
     switch (event->type) {
         case SDL_EVENT_QUIT:
             return SDL_APP_SUCCESS;
@@ -804,9 +884,32 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
 
 SDL_AppResult SDL_AppIterate(void* appstate) {
     App* app = static_cast<App*>(appstate);
+#ifdef __EMSCRIPTEN__
+    // On the web, vsync means driving the loop from requestAnimationFrame,
+    // which SDL can only set up and confirm once the loop is running. Asked
+    // from SDL_AppInit, the check fails and SDL falls back to simulated vsync,
+    // busy-waiting out the rest of every frame on the main thread. Never
+    // asked, the loop runs unthrottled on setTimeout(0).
+    if (!app->vsync) app->vsync = SDL_SetRenderVSync(app->sdl, 1);
+#endif
     app->syncWindow();
     app->refreshLayout();
     app->tick();
+    // Idle (nothing animating, latest state on screen): stop ticking until
+    // something happens.
+#ifdef __EMSCRIPTEN__
+    if (app->idle) {
+        webPaused = true;
+        emscripten_pause_main_loop();
+    }
+#else
+    // Natively, with nothing presented there's no vsync to wait on, so an idle
+    // loop would spin: block on events instead.
+    if (app->idle != app->blocking) {
+        app->blocking = app->idle;
+        SDL_SetHint(SDL_HINT_MAIN_CALLBACK_RATE, app->blocking ? "waitevent" : "0");
+    }
+#endif
     return SDL_APP_CONTINUE;
 }
 
