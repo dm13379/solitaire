@@ -27,9 +27,13 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(SDL3)
 
+add_library(solitaire_logic STATIC src/game.cpp src/solver.cpp src/analysis.cpp)
+target_include_directories(solitaire_logic PUBLIC src)
+
 add_executable(solitaire
     src/main.cpp
-    src/game.cpp
+    src/controls.cpp
+    src/seed_dialog.cpp
     src/render.cpp
     src/audio.cpp
     src/storage.cpp
@@ -37,7 +41,7 @@ add_executable(solitaire
     src/stb_impl.cpp
 )
 target_include_directories(solitaire PRIVATE third_party)
-target_link_libraries(solitaire PRIVATE SDL3::SDL3-static)
+target_link_libraries(solitaire PRIVATE solitaire_logic SDL3::SDL3-static)
 # Single source of truth for the version the game displays on screen.
 target_compile_definitions(solitaire PRIVATE APP_VERSION="${PROJECT_VERSION}")
 
@@ -103,10 +107,22 @@ if(APPLE AND NOT EMSCRIPTEN)
         MACOSX_PACKAGE_LOCATION "Resources")
 endif()
 
-# --- Winnability solver / Monte Carlo (native analysis tool; not shipped) ---
+# --- Winnability and pool generation CLI ---
 if(NOT EMSCRIPTEN)
     find_package(Threads REQUIRED)
-    add_executable(solver tools/solver.cpp src/game.cpp)
-    target_include_directories(solver PRIVATE src)
-    target_link_libraries(solver PRIVATE Threads::Threads)
+    add_executable(solver tools/solver.cpp)
+    target_link_libraries(solver PRIVATE solitaire_logic Threads::Threads)
+endif()
+
+option(BUILD_TESTING "Build the rules and solution tests" OFF)
+if(BUILD_TESTING)
+    enable_testing()
+    foreach(test IN ITEMS test_game test_solution)
+        add_executable(${test} tests/${test}.cpp)
+        target_link_libraries(${test} PRIVATE solitaire_logic)
+        if(EMSCRIPTEN)
+            target_link_options(${test} PRIVATE "-sALLOW_MEMORY_GROWTH=1" "-sENVIRONMENT=node")
+        endif()
+        add_test(NAME ${test} COMMAND ${test})
+    endforeach()
 endif()

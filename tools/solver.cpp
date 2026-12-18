@@ -1,344 +1,33 @@
-// Sawayama Solitaire winnability solver + Monte Carlo analysis.
-//
-// The game is perfect-information and deterministic given the deal, so this is a
-// graph search for a path that empties everything onto the foundations. The
-// conservative auto-mover doesn't affect winnability (it never blocks a win, and
-// double-click can force any foundation-ready card), so the solver treats every
-// foundation-ready exposed card as movable. It reuses Game only to generate deals
-// (matching the real ace-filtered shuffle).
-//
-// Search: iterative DFS over canonicalized states with a transposition table.
-//   - "Safe" foundation moves (the conservative auto-mover rule, which is
-//     provably never-needed) are auto-applied -- a sound, completeness-preserving
-//     reduction. Unsafe foundation moves are kept as optional branches.
-//   - The 7 tableau columns are interchangeable, so they're sorted before
-//     hashing; empty columns are interchangeable, so only the first is a target.
-//   - A progress heuristic explores higher-scoring children first so winnable
-//     deals beeline toward the goal.
-//   - Per-deal node budget => each deal returns solved / unsolvable / undetermined
-//     (budget hit). State is a fixed-size POD so copies are a single memcpy.
-//
+// Monte Carlo and pool generation use the same verified search as Resolve.
 // Usage:
 //   solver [--deals N] [--start S] [--budget B] [--threads T]
-//   solver --seed S                 # solve one deal, print the outcome
-//
-// Seeds are reproducible with the same build (std::mt19937_64 + std::shuffle).
+//   solver --seed S
 #include <algorithm>
-#include <array>
 #include <atomic>
 #include <chrono>
-#include <climits>
 #include <cmath>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <thread>
-#include <unordered_set>
 #include <vector>
 
-#include "game.hpp"
+#include "solver.hpp"
 
 namespace {
-
-// Card encoding matches Game::serialize: id = suit*13 + (rank-1); suits
-// {Hearts=0, Diamonds=1, Spades=2, Clubs=3}; Hearts/Diamonds are red.
-inline int csuit(uint8_t c) { return c / 13; }
-inline int crank(uint8_t c) { return c % 13 + 1; }
-inline bool cred(uint8_t c) { int s = c / 13; return s == 0 || s == 1; }
-inline bool canStackOn(uint8_t moving, uint8_t onto) {
-    return crank(moving) == crank(onto) - 1 && cred(moving) != cred(onto);
-}
-
-// A fixed-capacity card stack. Columns max out around 19 cards (<=7 dealt + a
-// <=12-card run); stock and waste are <=24. 24 is a safe bound with margin.
-constexpr int kCap = 24;
-struct Pile {
-    uint8_t a[kCap];
-    uint8_t n = 0;
-    bool empty() const { return n == 0; }
-    uint8_t back() const { return a[n - 1]; }
-    void push(uint8_t c) {
-        if (n >= kCap) { std::fprintf(stderr, "pile overflow\n"); std::abort(); }
-        a[n++] = c;
-    }
-    uint8_t pop() { return a[--n]; }
-};
-
-struct State {
-    Pile col[7];
-    Pile stock;  // drawn from the back
-    Pile waste;  // top (back) is the only playable card
-    uint8_t found[4] = {0, 0, 0, 0};
-    int cell = -1;  // free cell card (-1 = empty); usable only once stock is gone
-};
-
-// The free cell unlocks permanently once the stock is exhausted; since the stock
-// only shrinks, "stock empty" == "free cell available".
-inline bool cellActive(const State& s) { return s.stock.empty(); }
-inline bool isWin(const State& s) {
-    return s.found[0] == 13 && s.found[1] == 13 && s.found[2] == 13 && s.found[3] == 13;
-}
-inline bool foundationReady(const State& s, uint8_t c) {
-    return s.found[csuit(c)] == crank(c) - 1;
-}
-
-// Smallest opposite-color rank still in play (not on a foundation), or INT_MAX.
-inline int minOpp(const State& s, int suit) {
-    bool red = (suit == 0 || suit == 1);
-    int best = INT_MAX;
-    for (int i = 0; i < 4; ++i) {
-        if ((i == 0 || i == 1) == red) continue;
-        if (s.found[i] >= 13) continue;
-        best = std::min(best, s.found[i] + 1);
-    }
-    return best;
-}
-
-// The conservative auto-mover rule (kept in sync with Game::autoEligible). These
-// cards are provably never needed in the tableau, so auto-applying them is sound.
-inline bool autoEligible(const State& s, uint8_t c) {
-    if (!foundationReady(s, c)) return false;
-    if (crank(c) <= 2) return true;
-    int m = minOpp(s, csuit(c));
-    if (m == INT_MAX) return true;
-    return crank(c) <= m;
-}
-
-void autoAdvance(State& s) {
-    bool moved = true;
-    while (moved) {
-        moved = false;
-        for (int i = 0; i < 7; ++i)
-            if (!s.col[i].empty() && autoEligible(s, s.col[i].back())) {
-                uint8_t c = s.col[i].pop();
-                s.found[csuit(c)] = crank(c);
-                moved = true;
-            }
-        if (!s.waste.empty() && autoEligible(s, s.waste.back())) {
-            uint8_t c = s.waste.pop();
-            s.found[csuit(c)] = crank(c);
-            moved = true;
-        }
-        if (s.cell >= 0 && autoEligible(s, (uint8_t)s.cell)) {
-            uint8_t c = (uint8_t)s.cell;
-            s.cell = -1;
-            s.found[csuit(c)] = crank(c);
-            moved = true;
-        }
-    }
-}
-
-void moveRun(State& ns, int src, int j, int dst) {
-    Pile& cs = ns.col[src];
-    Pile& cd = ns.col[dst];
-    for (int t = j; t < cs.n; ++t) cd.push(cs.a[t]);
-    cs.n = (uint8_t)j;
-}
-
-// Generate children (each is one raw move; the caller auto-advances them),
-// ordered foundation -> build -> stash -> draw so the DFS tries progress first.
-void genChildren(const State& s, std::vector<State>& out) {
-    int firstEmpty = -1;
-    for (int d = 0; d < 7; ++d)
-        if (s.col[d].empty()) { firstEmpty = d; break; }
-
-    // 1. Unsafe foundation moves (safe ones were already auto-advanced).
-    auto sendUp = [&](uint8_t c, int fromCol, bool fromWaste, bool fromCell) {
-        if (!foundationReady(s, c) || autoEligible(s, c)) return;
-        State ns = s;
-        if (fromCol >= 0) ns.col[fromCol].pop();
-        else if (fromWaste) ns.waste.pop();
-        else if (fromCell) ns.cell = -1;
-        ns.found[csuit(c)] = crank(c);
-        out.push_back(ns);
-    };
-    for (int i = 0; i < 7; ++i)
-        if (!s.col[i].empty()) sendUp(s.col[i].back(), i, false, false);
-    if (!s.waste.empty()) sendUp(s.waste.back(), -1, true, false);
-    if (s.cell >= 0) sendUp((uint8_t)s.cell, -1, false, true);
-
-    // 2. Tableau run -> tableau (any valid descending/alt-color suffix).
-    for (int src = 0; src < 7; ++src) {
-        const Pile& cs = s.col[src];
-        if (cs.empty()) continue;
-        int len = cs.n;
-        int k = len - 1;
-        while (k > 0 && canStackOn(cs.a[k], cs.a[k - 1])) --k;  // longest movable run
-        for (int j = len - 1; j >= k; --j) {
-            uint8_t bottom = cs.a[j];  // the card that lands on the destination
-            for (int dst = 0; dst < 7; ++dst) {
-                if (dst == src) continue;
-                if (s.col[dst].empty()) {
-                    if (dst != firstEmpty || j == 0) continue;  // empties equal; whole-col is a no-op
-                } else if (!canStackOn(bottom, s.col[dst].back())) {
-                    continue;
-                }
-                State ns = s;
-                moveRun(ns, src, j, dst);
-                out.push_back(ns);
-            }
-        }
-    }
-
-    // 3. Waste top -> tableau.
-    if (!s.waste.empty()) {
-        uint8_t c = s.waste.back();
-        for (int dst = 0; dst < 7; ++dst) {
-            if (s.col[dst].empty()) {
-                if (dst != firstEmpty) continue;
-            } else if (!canStackOn(c, s.col[dst].back())) {
-                continue;
-            }
-            State ns = s;
-            ns.waste.pop();
-            ns.col[dst].push(c);
-            out.push_back(ns);
-        }
-    }
-
-    // 4. Free cell -> tableau.
-    if (s.cell >= 0) {
-        uint8_t c = (uint8_t)s.cell;
-        for (int dst = 0; dst < 7; ++dst) {
-            if (s.col[dst].empty()) {
-                if (dst != firstEmpty) continue;
-            } else if (!canStackOn(c, s.col[dst].back())) {
-                continue;
-            }
-            State ns = s;
-            ns.cell = -1;
-            ns.col[dst].push(c);
-            out.push_back(ns);
-        }
-    }
-
-    // 5. Stash an exposed card into the free cell.
-    if (cellActive(s) && s.cell < 0) {
-        for (int src = 0; src < 7; ++src)
-            if (!s.col[src].empty()) {
-                State ns = s;
-                ns.cell = ns.col[src].pop();
-                out.push_back(ns);
-            }
-        if (!s.waste.empty()) {
-            State ns = s;
-            ns.cell = ns.waste.pop();
-            out.push_back(ns);
-        }
-    }
-
-    // 6. Draw three from the stock (single pass; deterministic).
-    if (!s.stock.empty()) {
-        State ns = s;
-        for (int i = 0; i < 3 && !ns.stock.empty(); ++i) ns.waste.push(ns.stock.pop());
-        out.push_back(ns);
-    }
-}
-
-// Canonical 64-bit hash: columns sorted (interchangeable), with separators.
-uint64_t canonHash(const State& s) {
-    const Pile* cols[7];
-    for (int i = 0; i < 7; ++i) cols[i] = &s.col[i];
-    std::sort(cols, cols + 7, [](const Pile* a, const Pile* b) {
-        int n = std::min(a->n, b->n);
-        for (int i = 0; i < n; ++i)
-            if (a->a[i] != b->a[i]) return a->a[i] < b->a[i];
-        return a->n < b->n;
-    });
-    uint64_t h = 1469598103934665603ull;
-    auto mix = [&](uint8_t b) { h ^= b; h *= 1099511628211ull; };
-    for (auto cp : cols) {
-        mix(0xFF);
-        for (int i = 0; i < cp->n; ++i) mix(cp->a[i]);
-    }
-    mix(0xFE);
-    for (int i = 0; i < s.stock.n; ++i) mix(s.stock.a[i]);
-    mix(0xFD);
-    for (int i = 0; i < s.waste.n; ++i) mix(s.waste.a[i]);
-    mix(0xFC);
-    for (int i = 0; i < 4; ++i) mix(s.found[i]);
-    mix(0xFB);
-    mix((uint8_t)(s.cell + 1));
-    return h;
-}
-
-// Cheap progress heuristic: foundation cards plus exposed cards about to advance.
-inline int progressScore(const State& s) {
-    int sc = s.found[0] + s.found[1] + s.found[2] + s.found[3];
-    for (int i = 0; i < 7; ++i)
-        if (!s.col[i].empty() && foundationReady(s, s.col[i].back())) ++sc;
-    if (!s.waste.empty() && foundationReady(s, s.waste.back())) ++sc;
-    if (s.cell >= 0 && foundationReady(s, (uint8_t)s.cell)) ++sc;
-    return sc;
-}
-
-enum Outcome { SOLVED, UNSOLVABLE, UNDETERMINED };
-
-struct Frame {
-    std::vector<State> kids;
-    size_t idx = 0;
-};
-
-Outcome solve(const State& init, size_t budget, size_t* nodesOut = nullptr) {
-    std::unordered_set<uint64_t> closed;
-    closed.reserve(1 << 15);
-    std::vector<Frame> stack;
-    size_t nodes = 0;
-    struct NodesGuard {
-        size_t* o;
-        size_t& n;
-        ~NodesGuard() { if (o) *o = n; }
-    } guard{nodesOut, nodes};
-
-    auto expand = [&](const State& st0) -> int {  // 1 = win, 0 = pushed, -1 = already seen
-        ++nodes;
-        State st = st0;
-        autoAdvance(st);
-        if (isWin(st)) return 1;
-        if (!closed.insert(canonHash(st)).second) return -1;
-        Frame f;
-        genChildren(st, f.kids);
-        size_t nk = f.kids.size();
-        if (nk > 1) {  // explore higher-progress children first (scores precomputed once)
-            std::vector<std::pair<int, size_t>> order(nk);
-            for (size_t i = 0; i < nk; ++i) order[i] = {progressScore(f.kids[i]), i};
-            std::stable_sort(order.begin(), order.end(),
-                             [](const auto& a, const auto& b) { return a.first > b.first; });
-            std::vector<State> reordered;
-            reordered.reserve(nk);
-            for (auto& pr : order) reordered.push_back(f.kids[pr.second]);
-            f.kids.swap(reordered);
-        }
-        stack.push_back(std::move(f));
-        return 0;
-    };
-
-    if (expand(init) == 1) return SOLVED;
-    while (!stack.empty()) {
-        if (nodes >= budget) return UNDETERMINED;
-        Frame& f = stack.back();
-        if (f.idx >= f.kids.size()) {
-            stack.pop_back();
-            continue;
-        }
-        State child = f.kids[f.idx++];
-        if (expand(child) == 1) return SOLVED;  // expand may invalidate f; not reused
-    }
-    return UNSOLVABLE;
-}
-
-State dealSeed(uint64_t seed) {
+Game dealSeed(uint64_t seed) {
     Game g;
     g.rng.seed(seed);
     g.deal();
-    State s;
-    for (int i = 0; i < 7; ++i)
-        for (const auto& c : g.tableau[i])
-            s.col[i].push((uint8_t)((int)c.suit * 13 + (c.rank - 1)));
-    for (const auto& c : g.stock) s.stock.push((uint8_t)((int)c.suit * 13 + (c.rank - 1)));
-    for (int i = 0; i < 4; ++i) s.found[i] = (uint8_t)g.foundation[i];
-    return s;
+    return g;
+}
+
+Outcome solve(const Game& game, size_t budget, size_t* nodesOut = nullptr) {
+    Solver solver(game, Style::Short, budget);
+    solver.step(0);
+    if (nodesOut) *nodesOut = solver.nodes();
+    return solver.outcome();
 }
 
 struct Tally {
@@ -426,7 +115,7 @@ int genPool(uint32_t bits, size_t budget, int threads, const char* out) {
             if (b >= numBlocks) break;
             uint32_t lo = b * BLOCK, hi = std::min(bits, lo + BLOCK);
             for (uint32_t seed = lo; seed < hi; ++seed)
-                if (solve(dealSeed(seed), budget) == SOLVED) win[seed] = 1;
+                if (solve(dealSeed(seed), budget) == Outcome::Solved) win[seed] = 1;
             done.fetch_add(hi - lo, std::memory_order_relaxed);
         }
     };
@@ -482,7 +171,7 @@ int main(int argc, char** argv) {
             size_t nodes = 0;
             Outcome o = solve(dealSeed(seed), budget, &nodes);
             std::printf("seed %llu: %s  (nodes: %zu)\n", (unsigned long long)seed,
-                        o == SOLVED ? "solvable" : o == UNSOLVABLE ? "unsolvable" : "undetermined",
+                        o == Outcome::Solved ? "solvable" : o == Outcome::Unsolvable ? "unsolvable" : "undetermined",
                         nodes);
             return 0;
         }
@@ -501,16 +190,16 @@ int main(int argc, char** argv) {
     std::vector<std::thread> pool;
     auto t0 = std::chrono::steady_clock::now();
     for (int t = 0; t < threads; ++t) {
-        long lo = start + (long)((__int128)deals * t / threads);
-        long hi = start + (long)((__int128)deals * (t + 1) / threads);
+        uint64_t lo = start + (deals / threads) * t + std::min<long>(t, deals % threads);
+        uint64_t hi = lo + deals / threads + (t < deals % threads);
         pool.emplace_back([&, t, lo, hi] {
             Tally& tl = partials[t];
-            for (long seed = lo; seed < hi; ++seed) {
+            for (uint64_t seed = lo; seed < hi; ++seed) {
                 size_t nd = 0;
                 Outcome o = solve(dealSeed((uint64_t)seed), budget, &nd);
                 tl.totalNodes += nd;
-                if (o == SOLVED) { tl.solved++; tl.solveNodes.push_back((uint32_t)nd); }
-                else if (o == UNSOLVABLE) { tl.unsolvable++; tl.unsolvableSeeds.push_back(seed); }
+                if (o == Outcome::Solved) { tl.solved++; tl.solveNodes.push_back((uint32_t)nd); }
+                else if (o == Outcome::Unsolvable) { tl.unsolvable++; tl.unsolvableSeeds.push_back(seed); }
                 else { tl.undetermined++; tl.undeterminedSeeds.push_back(seed); }
             }
         });

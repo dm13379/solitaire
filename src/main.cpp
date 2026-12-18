@@ -11,11 +11,14 @@
 #include <cmath>
 #include <cstdio>
 #include <cstring>
-#include <functional>
+#include <optional>
+#include <utility>
 #include <string>
 #include <vector>
 
+#include "analysis.hpp"
 #include "audio.hpp"
+#include "controls.hpp"
 #include "game.hpp"
 #include "render.hpp"
 #include "storage.hpp"
@@ -72,7 +75,7 @@ extern "C" EMSCRIPTEN_KEEPALIVE void webWake() {
 struct Lift {
     bool active = false;
     bool followPointer = false;
-    PileKind src = PileKind::Tableau;
+    PileKind pile = PileKind::Tableau;
     int col = -1;
     std::vector<Card> cards;  // cards[0] is the grabbed/leading card
     float fanY = 0;
@@ -80,7 +83,10 @@ struct Lift {
     float px = 0, py = 0;                  // pointer position while dragging
     float fromX = 0, fromY = 0, toX = 0, toY = 0;  // flight endpoints (leading card)
     float t = 0, dur = 0.18f;
-    std::function<void()> onComplete;
+
+    int hidden(PileKind kind, int index = -1) const {
+        return active && kind == pile && index == col ? (int)cards.size() : 0;
+    }
 };
 
 struct App {
@@ -91,6 +97,20 @@ struct App {
     Renderer rr;
     Audio audio;
     Game game;
+    History history;
+    SeedDialog seeds;
+
+    Controls controls;
+    std::optional<Analysis> analysis;
+    std::optional<Game> demo;
+    size_t nextAction = 0;
+    int autoCount = 0;
+    bool singleStep = false;
+    float wait = 0;
+
+    Game& board() { return demo ? *demo : game; }
+    bool playing() const { return controls.mode == Mode::Demo && !controls.paused; }
+
     Stats stats;
     Layout layout;
     float outW = 0, outH = 0;  // render-target size used for the current layout
@@ -119,14 +139,15 @@ struct App {
 
     // Draw animation: the newly drawn cards fly from the stock into the waste.
     bool drawing = false;
-    float drawStart = 0, drawEnd = 0;
+    float drawElapsed = 0, drawEnd = 0;
     int drawFrom = 0;  // first waste index that is animating in
 
     float nowSec() const { return SDL_GetTicks() / 1000.0f; }
 
     // Something is moving on its own and needs a frame every vsync.
     bool animating() const {
-        return dealing || drawing || (lift.active && !lift.followPointer) ||
+        return controls.mode == Mode::Searching || playing() ||
+               (!demo && (dealing || drawing || (lift.active && !lift.followPointer))) ||
                (tutOpen ? tutT < 1 : tutT > 0);
     }
 
@@ -160,7 +181,9 @@ struct App {
         if (w != outW || h != outH) dirty = true;
         outW = (float)w;
         outH = (float)h;
-        layout = computeLayout((float)w, (float)h, (int)game.waste.size());
+        int depth = 0;
+        for (const auto& pile : board().tableau) depth = std::max(depth, (int)pile.size());
+        layout = computeLayout(outW, outH, (int)board().waste.size(), controls.mode != Mode::Play, depth);
     }
 
     SDL_FRect wasteTopRect() const {
@@ -174,7 +197,7 @@ struct App {
     }
 
     void persist() {
-        saveGame(game.serialize());
+        saveGame(history.serialize(game));
         gameDirty = false;
     }
 
@@ -210,6 +233,8 @@ struct App {
     }
 
     void beginNewDeal() {
+        history.reset(game);
+        lastClickTime = 0;
         won = false;
         drawing = false;
         lift = Lift{};
@@ -231,8 +256,8 @@ struct App {
 
     void startDrawAnim(int n) {
         drawing = true;
-        drawStart = nowSec();
-        drawFrom = (int)game.waste.size() - n;  // the n newest waste cards animate in
+        drawElapsed = 0;
+        drawFrom = (int)board().waste.size() - n;  // the n newest waste cards animate in
         drawEnd = (n - 1) * kDealStagger + kDealDur;
     }
 
@@ -275,22 +300,21 @@ struct App {
             cardRect = tableauCardRect(layout, pressCol, pressIdx);
             auto& pile = game.tableau[pressCol];
             lift.cards.assign(pile.begin() + pressIdx, pile.end());
-            pile.erase(pile.begin() + pressIdx, pile.end());
             lift.fanY = layout.fanY;
         } else if (pressKind == PileKind::Waste) {
             cardRect = wasteTopRect();
             lift.cards = {game.waste.back()};
-            game.waste.pop_back();
             lift.fanY = 0;
         } else {  // FreeCell
             cardRect = layout.stock;
             lift.cards = {*game.freecell};
-            game.freecell.reset();
             lift.fanY = 0;
         }
         lift.active = true;
         lift.followPointer = true;
-        lift.src = pressKind;
+        lift.pile = pressKind;
+        lift.fromX = cardRect.x;
+        lift.fromY = cardRect.y;
         lift.col = pressCol;
         lift.grabDX = pressX - cardRect.x;
         lift.grabDY = pressY - cardRect.y;
@@ -299,165 +323,233 @@ struct App {
         audio.play(Sfx::Pickup);
     }
 
-    void resolveDrop() {
-        float lx = lift.px - lift.grabDX, ly = lift.py - lift.grabDY;
-        float cx = lx + layout.cardW * 0.5f, cy = ly + layout.cardH * 0.5f;
+    // The engine commits a move once. Rendering hides the arrival cards until
+    // they land, so a drag or a flight never leaves a half-mutated position.
+    enum class Motion { Drop, Flight, Automatic };
 
-        bool valid = false;
-        // Drag a single foundation-ready card onto any foundation slot.
-        if (lift.cards.size() == 1 && game.foundationReady(lift.cards[0])) {
-            for (int i = 0; i < 4 && !valid; ++i)
-                if (inRect(cx, cy, layout.foundations[i])) {
-                    game.foundation[(int)lift.cards[0].suit] = lift.cards[0].rank;
-                    valid = true;
-                }
+    bool perform(Action action, Motion motion) {
+        Game& g = board();
+        int oldWaste = (int)g.waste.size();
+        Lift flight;
+        if (motion != Motion::Drop && action.from != PileKind::Stock) {
+            SDL_FRect from;
+            if (action.from == PileKind::Tableau) {
+                const auto& pile = g.tableau[action.col];
+                from = tableauCardRect(layout, action.col, (int)pile.size() - action.count);
+                flight.cards.assign(pile.end() - action.count, pile.end());
+                flight.fanY = layout.fanY;
+            } else if (action.from == PileKind::Waste) {
+                from = wasteCardRect(layout, oldWaste - 1);
+                flight.cards = {g.waste.back()};
+            } else {
+                from = layout.stock;
+                flight.cards = {*g.freecell};
+            }
+            flight.fromX = from.x;
+            flight.fromY = from.y;
         }
-        if (!valid && lift.cards.size() == 1 && game.freecellUnlocked && !game.freecell &&
-            inRect(cx, cy, layout.stock)) {
-            game.freecell = lift.cards[0];
-            valid = true;
+
+        bool automatic = motion == Motion::Automatic;
+        if (!g.apply(action)) return false;
+        if (!demo) {
+            if (!automatic) history.record(action);
+            gameDirty = true;
         }
-        if (!valid) {
-            int dest = -1;
-            for (int col = 0; col < 7; ++col)
-                if (cx >= layout.tableau[col].x && cx < layout.tableau[col].x + layout.cardW) dest = col;
-            if (dest >= 0 && game.canDropOnColumn(lift.cards[0], dest)) {
-                for (auto& c : lift.cards) game.tableau[dest].push_back(c);
-                valid = true;
+
+        if (action.from == PileKind::Stock) {
+            audio.play(Sfx::Flip);
+            startDrawAnim((int)g.waste.size() - oldWaste);
+        } else if (motion == Motion::Drop) {
+            lift = Lift{};
+            audio.play(Sfx::Drop);
+            finishMotion();
+        } else {
+            flight.active = true;
+            flight.pile = action.to;
+            flight.col = action.dest;
+            SDL_FRect to = layout.stock;
+            if (action.to == PileKind::Tableau) {
+                int row = (int)g.tableau[action.dest].size() - action.count;
+                to = tableauCardRect(layout, action.dest, row);
+            } else if (action.to == PileKind::Foundation) {
+                flight.col = (int)flight.cards.front().suit;
+                to = layout.foundations[flight.col];
+            }
+            flight.toX = to.x;
+            flight.toY = to.y;
+            lift = std::move(flight);
+            audio.play(Sfx::Swoosh);
+        }
+        return true;
+    }
+
+    void resolveDrop() {
+        float cx = lift.px - lift.grabDX + layout.cardW * 0.5f;
+        float cy = lift.py - lift.grabDY + layout.cardH * 0.5f;
+        Action action{lift.pile, lift.col, (int)lift.cards.size(), PileKind::Tableau, -1};
+        if (inRect(cx, cy, layout.stock)) {
+            action.to = PileKind::FreeCell;
+        }
+        for (auto r : layout.foundations)
+            if (inRect(cx, cy, r)) action.to = PileKind::Foundation;
+
+        if (action.to != PileKind::Tableau && perform(action, Motion::Drop)) return;
+        action.to = PileKind::Tableau;
+        for (int col = 0; col < 7; ++col) {
+            auto r = layout.tableau[col];
+            if (cx >= r.x && cx < r.x + layout.cardW) {
+                action.dest = col;
+                if (perform(action, Motion::Drop)) return;
             }
         }
 
-        if (valid) {
-            audio.play(Sfx::Drop);
-            lift.active = false;
-            lift.cards.clear();
-            gameDirty = true;
-            maybeAutoMove();
-            checkWin();
-        } else {
-            snapBack();
-        }
-    }
-
-    void snapBack() {
-        float fx = lift.px - lift.grabDX, fy = lift.py - lift.grabDY;
-        float tx = fx, ty = fy;
-        if (lift.src == PileKind::Tableau) {
-            tx = layout.tableau[lift.col].x;
-            ty = layout.tableau[lift.col].y + (int)game.tableau[lift.col].size() * layout.fanY;
-        } else if (lift.src == PileKind::Waste) {
-            // Card was popped on pickup; it returns to the end of the waste.
-            SDL_FRect r = wasteCardRect(layout, (int)game.waste.size());
-            tx = r.x;
-            ty = r.y;
-        } else {
-            tx = layout.stock.x;
-            ty = layout.stock.y;
-        }
         lift.followPointer = false;
-        lift.fromX = fx;
-        lift.fromY = fy;
-        lift.toX = tx;
-        lift.toY = ty;
+        lift.toX = lift.fromX;
+        lift.toY = lift.fromY;
+        lift.fromX = lift.px - lift.grabDX;
+        lift.fromY = lift.py - lift.grabDY;
         lift.t = 0;
         lift.dur = 0.16f;
-        auto cards = lift.cards;
-        PileKind src = lift.src;
-        int col = lift.col;
-        lift.onComplete = [this, cards, src, col]() {
-            if (src == PileKind::Tableau)
-                for (auto& c : cards) game.tableau[col].push_back(c);
-            else if (src == PileKind::Waste)
-                game.waste.push_back(cards[0]);
-            else
-                game.freecell = cards[0];
-        };
-    }
-
-    void startFlight(Card c, float fx, float fy, float tx, float ty, std::function<void()> done) {
-        lift.active = true;
-        lift.followPointer = false;
-        lift.cards = {c};
-        lift.fanY = 0;
-        lift.fromX = fx;
-        lift.fromY = fy;
-        lift.toX = tx;
-        lift.toY = ty;
-        lift.t = 0;
-        lift.dur = 0.18f;
-        lift.onComplete = std::move(done);
-        audio.play(Sfx::Swoosh);
-    }
-
-    void maybeAutoMove() {
-        if (lift.active || dealing || drawing) return;
-        auto mv = game.findAutoMove();
-        if (!mv) return;
-        Card c = mv->card;
-        float fx, fy;
-        if (mv->kind == PileKind::Tableau) {
-            int n = (int)game.tableau[mv->col].size();
-            SDL_FRect rc = tableauCardRect(layout, mv->col, n - 1);
-            fx = rc.x;
-            fy = rc.y;
-            game.tableau[mv->col].pop_back();
-        } else if (mv->kind == PileKind::Waste) {
-            SDL_FRect rc = wasteTopRect();
-            fx = rc.x;
-            fy = rc.y;
-            game.waste.pop_back();
-        } else {
-            fx = layout.stock.x;
-            fy = layout.stock.y;
-            game.freecell.reset();
-        }
-        SDL_FRect dst = layout.foundations[(int)c.suit];
-        int suit = (int)c.suit;
-        startFlight(c, fx, fy, dst.x, dst.y, [this, suit, c]() { game.foundation[suit] = c.rank; });
     }
 
     void tryForce() {
-        Card c;
-        float fx, fy;
-        if (pressKind == PileKind::Tableau) {
-            auto& pile = game.tableau[pressCol];
-            if (pile.empty() || pressIdx != (int)pile.size() - 1) return;
-            c = pile.back();
-            if (!game.foundationReady(c)) return;
-            SDL_FRect rc = tableauCardRect(layout, pressCol, pressIdx);
-            fx = rc.x;
-            fy = rc.y;
-            pile.pop_back();
-        } else if (pressKind == PileKind::Waste) {
-            if (game.waste.empty()) return;
-            c = game.waste.back();
-            if (!game.foundationReady(c)) return;
-            SDL_FRect rc = wasteTopRect();
-            fx = rc.x;
-            fy = rc.y;
-            game.waste.pop_back();
-        } else {
-            if (!game.freecell) return;
-            c = *game.freecell;
-            if (!game.foundationReady(c)) return;
-            fx = layout.stock.x;
-            fy = layout.stock.y;
-            game.freecell.reset();
-        }
-        SDL_FRect dst = layout.foundations[(int)c.suit];
-        int suit = (int)c.suit;
-        startFlight(c, fx, fy, dst.x, dst.y, [this, suit, c]() { game.foundation[suit] = c.rank; });
+        if (pressKind == PileKind::Tableau && pressIdx != (int)game.tableau[pressCol].size() - 1)
+            return;
+        perform({pressKind, pressCol, 1, PileKind::Foundation, -1}, Motion::Flight);
     }
 
-    void checkWin() {
-        if (game.won() && !won) {
+    void finishMotion() {
+        Game& g = board();
+        if (auto mv = g.findAutoMove()) {
+            Action automatic{mv->kind, mv->col, 1, PileKind::Foundation, -1};
+            if (demo)
+                controls.detail = "Auto " + std::to_string(++autoCount) + "  " +
+                                  describeAction(g, automatic);
+            perform(automatic, Motion::Automatic);
+        } else if (demo) {
+            if (g.won()) {
+                controls.mode = Mode::Finished;
+                controls.title = "Solution complete";
+                controls.detail = std::to_string(nextAction) +
+                                  " decisions. Your game and win count are unchanged.";
+            } else if (singleStep) {
+                controls.paused = true;
+            }
+            wait = 0.55f;
+        } else if (g.won() && !won) {
             won = true;
             stats.wins++;
-            audio.play(Sfx::Win);  // victory ditty as the win screen appears
+            audio.play(Sfx::Win);
             saveStats(stats);
-            clearGame();  // a finished game shouldn't be resumed
+            clearGame();
             gameDirty = false;
         }
+    }
+
+    void finishSearch() {
+        controls.detail = analysis->message();
+        if (analysis->path().empty()) {
+            controls.mode = Mode::Finished;
+            controls.title = analysis->outcome() == Outcome::Undetermined
+                ? "Search inconclusive" : "No winning continuation";
+            return;
+        }
+        demo = analysis->start();
+        nextAction = 0;
+        controls.mode = Mode::Review;
+        controls.canTakeOver = true;
+        auto mistake = analysis->mistake();
+        controls.title = mistake
+            ? "Recorded decision " + std::to_string(*mistake + 1) + ": try another way"
+            : "Winning continuation";
+    }
+
+    void leaveResolve(bool takeOver) {
+        if (takeOver) {
+            // A move commits before its animation. Finish just that decision,
+            // including the rest of the automatic chain, before handing over.
+            game = std::move(*demo);
+            game.settle();
+            history.truncate(analysis->prefix());
+            for (size_t i = 0; i < nextAction; ++i) history.record(analysis->path()[i]);
+            persist();
+        }
+        analysis.reset();
+        demo.reset();
+        controls = Controls{};
+        lift = Lift{};
+        drawing = false;
+    }
+
+    void handleControl(Control c) {
+        switch (c) {
+            case Control::Restart: restart(); break;
+            case Control::Redeal: redeal(); break;
+            case Control::Help: openTutorial(); break;
+            case Control::Mute: setMuted(!stats.muted); break;
+            case Control::Seed:
+            case Control::Resolve:
+                if (drawing || lift.active) break;
+                dealing = false;
+                havePress = false;
+                lastClickTime = 0;
+                if (gameDirty) persist();
+                if (c == Control::Seed) seeds.open(window, game);
+                else controls.mode = Mode::Choose;
+                break;
+            case Control::Clear:
+            case Control::Short:
+                analysis.emplace(game, history, c == Control::Clear ? Style::Clear : Style::Short,
+                                 2000000);
+                controls.mode = Mode::Searching;
+                controls.title = "Searching...";
+                controls.detail = "Checking possible moves and verifying the solution.";
+                break;
+            case Control::PlayPause:
+            case Control::Step:
+                if (controls.mode != Mode::Review && controls.mode != Mode::Demo) break;
+                controls.mode = Mode::Demo;
+                singleStep = c == Control::Step;
+                controls.paused = !singleStep && !controls.paused;
+                if (singleStep || !nextAction) wait = 0;
+                break;
+            case Control::Speed:
+                controls.speed = controls.speed == 4 ? 0.5f : controls.speed * 2;
+                break;
+            case Control::TakeOver:
+                if (!controls.canTakeOver) break;
+                if (controls.mode == Mode::ConfirmTakeOver) {
+                    leaveResolve(true);
+                } else {
+                    controls.paused = true;
+                    controls.mode = Mode::ConfirmTakeOver;
+                }
+                break;
+            case Control::Exit:
+                if (controls.mode == Mode::ConfirmTakeOver)
+                    controls.mode = nextAction ? Mode::Demo : Mode::Review;
+                else
+                    leaveResolve(false);
+                break;
+            case Control::None: break;
+        }
+    }
+
+    void playNext() {
+        Action action = analysis->path()[nextAction];
+        autoCount = 0;
+        std::string number = std::to_string(nextAction + 1) + "/" +
+                             std::to_string(analysis->path().size());
+        controls.title = number + "  " + describeAction(*demo, action);
+        controls.detail.clear();
+        if (!perform(action, Motion::Flight)) {
+            controls.mode = Mode::Finished;
+            controls.title = "Playback stopped";
+            controls.detail = "The move could not be applied. Your game is unchanged.";
+            return;
+        }
+        ++nextAction;
+        controls.canTakeOver = nextAction < analysis->path().size();
     }
 
     void onPointerDown(float x, float y) {
@@ -478,31 +570,15 @@ struct App {
             redeal();
             return;
         }
-        if (inRect(x, y, layout.helpBtn)) {
-            openTutorial();
+        Control control = hitControl(layout, controls, x, y);
+        if (control != Control::None) {
+            handleControl(control);
             return;
         }
-        if (inRect(x, y, layout.redealBtn)) {
-            redeal();
-            return;
-        }
-        if (inRect(x, y, layout.restartBtn)) {
-            restart();
-            return;
-        }
-        if (inRect(x, y, layout.muteBtn)) {
-            setMuted(!stats.muted);
-            return;
-        }
-        if (dealing || drawing || (lift.active && !lift.followPointer)) return;  // animating
+        if (controls.mode != Mode::Play || dealing || drawing || lift.active) return;
 
         if (!game.stock.empty() && inRect(x, y, layout.stock)) {
-            int n = game.draw3();
-            if (n > 0) {
-                audio.play(Sfx::Flip);
-                startDrawAnim(n);  // auto-mover runs once the cards finish flying in
-                gameDirty = true;
-            }
+            perform({PileKind::Stock, -1, 0, PileKind::Waste, -1}, Motion::Flight);
             return;
         }
 
@@ -527,9 +603,9 @@ struct App {
             return;
         }
         // Hand cursor over the buttons (or anywhere while the win modal is up).
-        bool overBtn = inRect(x, y, layout.redealBtn) || inRect(x, y, layout.restartBtn) ||
-                       inRect(x, y, layout.muteBtn) || inRect(x, y, layout.helpBtn);
-        setHoverCursor(won || (overBtn && !lift.active));
+        bool overBtn = hitControl(layout, controls, x, y) != Control::None;
+        setHoverCursor(won || (overBtn && (!lift.active || demo)));
+        if (controls.mode != Mode::Play) return;
 
         if (lift.active && lift.followPointer) {
             lift.px = x;
@@ -547,7 +623,7 @@ struct App {
     }
 
     void onPointerUp(float x, float y) {
-        if (tutOpen) {
+        if (tutOpen || controls.mode != Mode::Play) {
             havePress = false;
             return;
         }
@@ -573,26 +649,15 @@ struct App {
     }
 
     // --- drawing ---
-    void drawButton(const SDL_FRect& r, const char* label) {
-        rr.fillRoundedRect(r, r.h * 0.25f, rgba(34, 120, 92));
-        float s = layout.uiTextPx;
-        float maxW = r.w * 0.84f;
-        float tw = rr.textWidth(s, label);
-        if (tw > maxW) {
-            s *= maxW / tw;
-            tw = maxW;
-        }
-        float th = rr.textHeight(s);
-        rr.drawText(r.x + (r.w - tw) * 0.5f, r.y + (r.h - th) * 0.5f, s, rgba(240, 248, 244), label);
-    }
-
     void draw() {
+        const Game& view = board();
         rr.clear(rgba(11, 84, 62));
 
         // Foundations (with a faint suit watermark when empty).
         for (int i = 0; i < 4; ++i) {
-            if (game.foundation[i] > 0) {
-                rr.drawCard(layout.foundations[i], Card{(Suit)i, game.foundation[i]});
+            int rank = view.foundation[i] - lift.hidden(PileKind::Foundation, i);
+            if (rank > 0) {
+                rr.drawCard(layout.foundations[i], Card{(Suit)i, rank});
             } else {
                 // Distinct dark panel (not the table green) with a muted suit mark.
                 // The mark is opaque: a translucent suit would double-blend where
@@ -605,36 +670,36 @@ struct App {
         }
 
         // Stock (with thickness for draws left) / waste / free cell.
-        if (!game.stock.empty()) {
-            rr.drawDeck(layout.stock, (int)game.stock.size());
-        } else if (game.freecellUnlocked) {
+        if (!view.stock.empty()) {
+            rr.drawDeck(layout.stock, (int)view.stock.size());
+        } else if (view.freecellUnlocked) {
             rr.drawSlot(layout.stock, true);
-            if (game.freecell) rr.drawCard(layout.stock, *game.freecell);
+            if (view.freecell && !lift.hidden(PileKind::FreeCell)) rr.drawCard(layout.stock, *view.freecell);
         } else {
             rr.drawSlot(layout.stock);
         }
         // Waste: the entire pile spills rightward (wrapping to a 2nd row) so every
         // card can be read.
         rr.drawSlot(layout.waste);
-        const float drawEl = nowSec() - drawStart;
-        for (int k = 0; k < (int)game.waste.size(); ++k) {
+        int wasteCount = (int)view.waste.size() - lift.hidden(PileKind::Waste);
+        for (int k = 0; k < wasteCount; ++k) {
             SDL_FRect dst = wasteCardRect(layout, k);
             if (drawing && k >= drawFrom) {
                 float reveal = (k - drawFrom) * kDealStagger;
-                if (drawEl < reveal) continue;  // still in the stock
-                if (drawEl < reveal + kDealDur) {
-                    float u = smoothstep((drawEl - reveal) / kDealDur);
+                if (drawElapsed < reveal) continue;  // still in the stock
+                if (drawElapsed < reveal + kDealDur) {
+                    float u = smoothstep((drawElapsed - reveal) / kDealDur);
                     dst.x = lerp(layout.stock.x, dst.x, u);
                     dst.y = lerp(layout.stock.y, dst.y, u);
                 }
             }
-            rr.drawCard(dst, game.waste[k]);
+            rr.drawCard(dst, view.waste[k]);
         }
 
         // Tableau (during the deal each card flies in from the stock).
         const float el = nowSec() - dealStart;
         for (int col = 0; col < 7; ++col) {
-            int n = (int)game.tableau[col].size();
+            int n = (int)view.tableau[col].size() - lift.hidden(PileKind::Tableau, col);
             if (n == 0) rr.drawSlot(layout.tableau[col]);
             for (int i = 0; i < n; ++i) {
                 SDL_FRect slot = tableauCardRect(layout, col, i);
@@ -647,21 +712,9 @@ struct App {
                         slot.y = lerp(layout.stock.y, slot.y, u);
                     }
                 }
-                rr.drawCard(slot, game.tableau[col][i]);
+                rr.drawCard(slot, view.tableau[col][i]);
             }
         }
-
-        // UI: wins counter (top-right), buttons.
-        char buf[64];
-        std::snprintf(buf, sizeof(buf), "%d wins", stats.wins);
-        float ws = layout.uiTextPx;
-        rr.drawText(layout.winsAnchor.x - rr.textWidth(ws, buf), layout.winsAnchor.y, ws,
-                    rgba(245, 245, 235), buf);
-        drawButton(layout.redealBtn, "Re-deal");
-        drawButton(layout.restartBtn, "Restart");
-        drawButton(layout.helpBtn, "?");
-        rr.fillRoundedRect(layout.muteBtn, layout.muteBtn.h * 0.25f, rgba(34, 120, 92));
-        rr.drawSpeaker(layout.muteBtn, stats.muted, rgba(240, 248, 244));
 
         // Faint build version, anchored to the bottom-right corner.
         float vs = layout.uiTextPx * 0.3f;
@@ -682,6 +735,9 @@ struct App {
             for (size_t k = 0; k < lift.cards.size(); ++k)
                 rr.drawCard(SDL_FRect{bx, by + k * lift.fanY, layout.cardW, layout.cardH}, lift.cards[k]);
         }
+
+        drawControls(rr, layout, view, controls, stats.wins, stats.muted);
+        if (seeds.active()) seeds.draw(rr, layout);
 
         // Win overlay.
         if (won) {
@@ -721,32 +777,34 @@ struct App {
         const float tutStep = dt / 0.14f;
         tutT = std::clamp(tutT + (tutOpen ? tutStep : -tutStep), 0.0f, 1.0f);
 
-        if (dealing && nowSec() - dealStart > dealEnd) {
-            dealing = false;
-            maybeAutoMove();  // nothing eligible at deal time, but stay consistent
-        }
-        if (drawing && nowSec() - drawStart > drawEnd) {
-            drawing = false;
-            maybeAutoMove();  // a newly drawn top card may now auto-advance
-            checkWin();
+        if (controls.mode == Mode::Searching && analysis->step(3)) finishSearch();
+        if (playing() && !drawing && !lift.active) {
+            wait -= dt * controls.speed;
+            if (wait <= 0) playNext();
         }
 
-        if (lift.active && !lift.followPointer) {
-            lift.t += dt;
+        // All flights, including draws and automatic moves, share the same
+        // pausable clock. Normal play keeps the original animation speed.
+        float motionDt = demo ? (playing() ? dt * controls.speed * 0.35f : 0) : dt;
+        if (dealing && nowSec() - dealStart > dealEnd) {
+            dealing = false;
+            finishMotion();
+        } else if (drawing) {
+            drawElapsed += motionDt;
+            if (drawElapsed >= drawEnd) {
+                drawing = false;
+                finishMotion();
+            }
+        } else if (lift.active && !lift.followPointer) {
+            lift.t += motionDt;
             if (lift.t >= lift.dur) {
-                auto cb = std::move(lift.onComplete);
-                lift.onComplete = nullptr;
-                lift.active = false;
-                lift.cards.clear();
-                if (cb) cb();
-                gameDirty = true;
-                maybeAutoMove();
-                checkWin();
+                lift = Lift{};
+                finishMotion();
             }
         }
 
         // Persist the game once it settles (no drag/animation/deal in flight).
-        if (gameDirty && !lift.active && !dealing && !drawing && !won) {
+        if (gameDirty && !demo && !lift.active && !dealing && !drawing && !won) {
             persist();
         }
         if (dirty) {
@@ -801,13 +859,12 @@ SDL_AppResult SDL_AppInit(void** appstate, int, char**) {
     // Resume a saved in-progress game if there is one; otherwise deal a fresh
     // game with the opening cascade.
     std::string saved = loadGame();
-    bool resumed = !saved.empty() && app->game.deserialize(saved) && !app->game.won();
+    bool resumed = !saved.empty() && app->history.deserialize(saved, app->game) && !app->game.won();
     if (resumed) {
         app->dealing = false;
     } else {
         app->game.dealWinnable();  // fresh, proven-winnable opening
-        app->startDealAnim();
-        app->persist();  // save the opening deal so a refresh resumes it
+        app->beginNewDeal();
     }
     app->refreshLayout();
     // Teach the rules on a genuinely first launch only: flag unset and no history,
@@ -835,6 +892,17 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
         default:
             app->dirty = true;
     }
+    if (app->seeds.active() && event->type != SDL_EVENT_QUIT) {
+        if (event->type == SDL_EVENT_MOUSE_BUTTON_DOWN) {
+            SDL_ConvertEventToRenderCoordinates(app->sdl, event);
+            app->refreshLayout();
+        }
+        if (auto seed = app->seeds.handle(app->window, *event, app->layout)) {
+            app->game.dealSeeded(*seed);
+            app->beginNewDeal();
+        }
+        return SDL_APP_CONTINUE;
+    }
     switch (event->type) {
         case SDL_EVENT_QUIT:
             return SDL_APP_SUCCESS;
@@ -856,6 +924,13 @@ SDL_AppResult SDL_AppEvent(void* appstate, SDL_Event* event) {
             app->onPointerMove(event->motion.x, event->motion.y);
             break;
         case SDL_EVENT_KEY_DOWN:
+            if (app->controls.mode != Mode::Play) {
+                if (event->key.repeat) break;
+                if (event->key.key == SDLK_ESCAPE) app->handleControl(Control::Exit);
+                if (event->key.key == SDLK_SPACE) app->handleControl(Control::PlayPause);
+                if (event->key.key == SDLK_RIGHT) app->handleControl(Control::Step);
+                break;
+            }
             if (event->key.key == SDLK_H || event->key.key == SDLK_SLASH ||
                 event->key.key == SDLK_QUESTION) {
                 app->toggleTutorial();

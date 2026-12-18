@@ -1,8 +1,10 @@
 #include "game.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
 #include <random>
+#include <span>
 #include <sstream>
 
 #include "pool_data.h"  // embedded bitmap of proven-winnable seeds
@@ -13,6 +15,7 @@ Game::Game() {
 }
 
 void Game::deal() {
+    hasSeed = false;
     std::vector<Card> deck;
     deck.reserve(52);
     for (int s = 0; s < 4; ++s)
@@ -64,15 +67,24 @@ void Game::dealWinnable() {
         return x;
     }();
 
-    auto isWinnable = [](uint32_t i) -> bool {
-        return (kWinnablePool[i >> 3] >> (i & 7)) & 1u;
-    };
     uint32_t seed;
     do {
         seed = (uint32_t)picker.bounded(kWinnablePoolBits);
-    } while (!isWinnable(seed));
+    } while (!inPool(seed));
 
     dealSeeded(seed);
+}
+
+bool Game::inPool(uint32_t seed) {
+    return seed < kWinnablePoolBits && ((kWinnablePool[seed >> 3] >> (seed & 7)) & 1u);
+}
+
+std::optional<uint32_t> Game::parseSeed(const std::string& text) {
+    uint32_t seed;
+    const char* end = text.data() + text.size();
+    auto result = std::from_chars(text.data(), end, seed);
+    if (result.ec != std::errc{} || result.ptr != end) return std::nullopt;
+    return seed;
 }
 
 void Game::dealSeeded(uint32_t s) {
@@ -94,6 +106,63 @@ int Game::draw3() {
 
 bool Game::won() const {
     return foundation[0] == 13 && foundation[1] == 13 && foundation[2] == 13 && foundation[3] == 13;
+}
+
+bool Game::apply(Action a) {
+    using enum PileKind;
+    if (a.from == Stock)
+        return a == Action{Stock, -1, 0, Waste, -1} && !stock.empty() && draw3() > 0;
+
+    if (a.count < 1) return false;
+    if (a.from != Tableau && (a.col != -1 || a.count != 1)) return false;
+    if (a.to != Tableau && (a.dest != -1 || a.count != 1)) return false;
+
+    std::span<const Card> run;
+    if (a.from == Tableau) {
+        if (a.col < 0 || a.col >= (int)tableau.size() || a.col == a.dest) return false;
+        const auto& pile = tableau[a.col];
+        if (!grabbable(a.col, (int)pile.size() - a.count)) return false;
+        run = std::span(pile).last(a.count);
+    } else if (a.from == Waste && !waste.empty()) {
+        run = std::span(waste).last(1);
+    } else if (a.from == FreeCell && freecellUnlocked && freecell) {
+        run = {&*freecell, 1};
+    } else {
+        return false;
+    }
+
+    Card first = run.front();
+    if (a.to == Tableau) {
+        if (a.dest < 0 || a.dest >= (int)tableau.size() || !canDropOnColumn(first, a.dest))
+            return false;
+        auto& dst = tableau[a.dest];
+        dst.insert(dst.end(), run.begin(), run.end());
+    } else if (a.to == Foundation && foundationReady(first)) {
+        foundation[(int)first.suit] = first.rank;
+    } else if (a.to == FreeCell && freecellUnlocked && !freecell) {
+        freecell = first;
+    } else {
+        return false;
+    }
+
+    if (a.from == Tableau) {
+        auto& src = tableau[a.col];
+        src.resize(src.size() - a.count);
+    } else if (a.from == Waste) {
+        waste.pop_back();
+    } else {
+        freecell.reset();
+    }
+    return true;
+}
+
+bool Game::advanceAuto() {
+    auto move = findAutoMove();
+    return move && apply({move->kind, move->col, 1, PileKind::Foundation, -1});
+}
+
+void Game::settle() {
+    while (advanceAuto()) {}
 }
 
 bool Game::canStackOn(Card moving, Card onto) {
@@ -178,9 +247,11 @@ bool Game::deserialize(const std::string& s) {
 
     std::array<int, 4> f{};
     int u = 0, c = -1;
-    in >> tag >> f[0] >> f[1] >> f[2] >> f[3];
-    in >> tag >> u;
-    in >> tag >> c;
+    if (!(in >> tag >> f[0] >> f[1] >> f[2] >> f[3]) || tag != "F") return false;
+    for (int rank : f)
+        if (rank < 0 || rank > 13) return false;
+    if (!(in >> tag >> u) || tag != "U" || (u != 0 && u != 1)) return false;
+    if (!(in >> tag >> c) || tag != "C" || c < -1 || c > 51) return false;
 
     auto readPile = [&](std::vector<Card>& v) {
         v.clear();
@@ -200,21 +271,24 @@ bool Game::deserialize(const std::string& s) {
         if (!readPile(t2[i])) return false;
     if (in.fail()) return false;
 
+    // Older saves have no seed. Additional attempt data belongs to the caller.
+    std::optional<uint32_t> savedSeed;
+    if ((in >> tag) && tag == "R") {
+        std::string value;
+        if (!(in >> value)) return false;
+        savedSeed = parseSeed(value);
+        if (!savedSeed) return false;
+    }
+
     foundation = f;
     freecellUnlocked = (u != 0);
-    freecell = (c >= 0 && c <= 51) ? std::optional<Card>(cardFromId(c)) : std::nullopt;
+    freecell = c >= 0 ? std::optional<Card>(cardFromId(c)) : std::nullopt;
     stock = std::move(s2);
     waste = std::move(w2);
     for (int i = 0; i < 7; ++i) tableau[i] = std::move(t2[i]);
 
-    // Optional trailer (absent in saves written before restart existed): the
-    // seed this deal came from, so Restart can reproduce the opening.
-    unsigned long sd = 0;
-    hasSeed = false;
-    if ((in >> tag) && tag == "R" && (in >> sd)) {
-        seed = (uint32_t)sd;
-        hasSeed = true;
-    }
+    hasSeed = savedSeed.has_value();
+    seed = savedSeed.value_or(0);
     return true;
 }
 
@@ -224,7 +298,7 @@ std::optional<AutoSource> Game::findAutoMove() const {
             return AutoSource{PileKind::Tableau, col, tableau[col].back()};
     if (!waste.empty() && autoEligible(waste.back()))
         return AutoSource{PileKind::Waste, -1, waste.back()};
-    if (freecell && autoEligible(*freecell))
+    if (freecellUnlocked && freecell && autoEligible(*freecell))
         return AutoSource{PileKind::FreeCell, -1, *freecell};
     return std::nullopt;
 }

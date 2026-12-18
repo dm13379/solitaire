@@ -22,6 +22,18 @@ struct Card {
 // Which physical pile a card lives in (used for moves and animations).
 enum class PileKind { Tableau, Waste, Stock, Foundation, FreeCell };
 
+// Physical columns, even when the solver compares positions up to permutation.
+// Only tableau endpoints use an index. A draw moves Stock to Waste with count 0.
+struct Action {
+    PileKind from;
+    int col;    // -1 outside the tableau
+    int count;  // length of the suffix to move
+    PileKind to;
+    int dest;   // -1 outside the tableau
+
+    bool operator==(const Action&) const = default;
+};
+
 // Description of a card the auto-mover (or a forced double-click) wants to send
 // to its foundation, including where it currently sits.
 struct AutoSource {
@@ -52,10 +64,10 @@ struct Game {
     // reproduces an identical deal everywhere (this is what the solver relies on).
     void deal();
 
-    // Deal a fresh game drawn from the embedded pool of proven-winnable seeds, so
-    // the player only ever sees winnable openings. Picks a random pool seed using
-    // its own entropy source (the chosen seed is then reproduced deterministically).
+    // Random deals come exclusively from the pool of proven-winnable seeds.
     void dealWinnable();
+    static bool inPool(uint32_t seed);
+    static std::optional<uint32_t> parseSeed(const std::string& text);
 
     // Re-deal the exact opening produced by `s` (records it in seed/hasSeed).
     void dealSeeded(uint32_t s);
@@ -63,6 +75,12 @@ struct Game {
     // Draw up to three cards from the stock to the waste (single pass). Unlocks
     // the free cell once the stock is exhausted. Returns how many were drawn.
     int draw3();
+
+    // Apply one legal action, leaving the board unchanged on rejection.
+    // Animate the resulting chain one card at a time or settle it immediately.
+    bool apply(Action action);
+    bool advanceAuto();
+    void settle();
 
     bool won() const;
 
@@ -78,7 +96,7 @@ struct Game {
     // Smallest opposite-color rank still in play (not yet on a foundation), or
     // INT_MAX if no opposite-color card remains.
     int minOppositeColorInPlay(Suit s) const;
-    // Conservative auto-advance test: foundation-ready AND (Ace OR no smaller
+    // Conservative auto-advance test: foundation-ready AND (Ace or Two OR no smaller
     // opposite-color card can still use this card to hold it).
     bool autoEligible(Card c) const;
     // Find the next card the conservative auto-mover should send up, if any.
