@@ -27,17 +27,28 @@ FetchContent_Declare(
 )
 FetchContent_MakeAvailable(SDL3)
 
+add_library(solitaire_model STATIC
+    src/game.cpp
+    src/solver.cpp
+    src/playback.cpp
+)
+target_include_directories(solitaire_model PUBLIC src)
+if(EMSCRIPTEN)
+    target_link_options(solitaire_model INTERFACE "-sALLOW_MEMORY_GROWTH=1")
+endif()
+
 add_executable(solitaire
     src/main.cpp
-    src/game.cpp
     src/render.cpp
+    src/resolve_view.cpp
+    src/seed.cpp
     src/audio.cpp
     src/storage.cpp
     src/tutorial.cpp
     src/stb_impl.cpp
 )
 target_include_directories(solitaire PRIVATE third_party)
-target_link_libraries(solitaire PRIVATE SDL3::SDL3-static)
+target_link_libraries(solitaire PRIVATE solitaire_model SDL3::SDL3-static)
 # Single source of truth for the version the game displays on screen.
 target_compile_definitions(solitaire PRIVATE APP_VERSION="${PROJECT_VERSION}")
 
@@ -45,7 +56,6 @@ if(EMSCRIPTEN)
     # Emscripten only links statically; emit index.html via our PWA shell.
     set_target_properties(solitaire PROPERTIES OUTPUT_NAME index SUFFIX ".html")
     target_link_options(solitaire PRIVATE
-        "-sALLOW_MEMORY_GROWTH=1"
         "-sENVIRONMENT=web"
         "SHELL:--shell-file ${CMAKE_CURRENT_SOURCE_DIR}/web/shell.html"
     )
@@ -106,7 +116,21 @@ endif()
 # --- Winnability solver / Monte Carlo (native analysis tool; not shipped) ---
 if(NOT EMSCRIPTEN)
     find_package(Threads REQUIRED)
-    add_executable(solver tools/solver.cpp src/game.cpp)
-    target_include_directories(solver PRIVATE src)
-    target_link_libraries(solver PRIVATE Threads::Threads)
+    add_executable(solver tools/solver.cpp)
+    target_link_libraries(solver PRIVATE solitaire_model Threads::Threads)
 endif()
+
+include(CTest)
+if(BUILD_TESTING)
+    foreach(test IN ITEMS test_game test_moves test_solver test_playback)
+        add_executable(${test} tests/${test}.cpp)
+        target_link_libraries(${test} PRIVATE solitaire_model)
+        add_test(NAME ${test} COMMAND ${test})
+    endforeach()
+endif()
+
+# These tools also build as Node programs with the Emscripten toolchain.
+foreach(tool IN ITEMS search_experiment playback_experiment dealcheck)
+    add_executable(${tool} EXCLUDE_FROM_ALL tools/${tool}.cpp)
+    target_link_libraries(${tool} PRIVATE solitaire_model)
+endforeach()

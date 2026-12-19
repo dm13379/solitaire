@@ -5,7 +5,9 @@
 #include <array>
 #include <cstdint>
 #include <optional>
+#include <span>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include "rng.hpp"
@@ -21,6 +23,21 @@ struct Card {
 
 // Which physical pile a card lives in (used for moves and animations).
 enum class PileKind { Tableau, Waste, Stock, Foundation, FreeCell };
+
+struct Pile {
+    PileKind kind;
+    int col = -1;  // only for tableau columns
+    bool operator==(const Pile&) const = default;
+};
+
+struct Move {
+    Pile from, to;
+    int count = 1;  // length of the moving run, or one draw of up to three
+    static constexpr Move draw() { return {{PileKind::Stock}, {PileKind::Waste}}; }
+    bool operator==(const Move&) const = default;
+};
+
+std::optional<uint32_t> parseSeed(std::string_view text);
 
 // Description of a card the auto-mover (or a forced double-click) wants to send
 // to its foundation, including where it currently sits.
@@ -56,6 +73,7 @@ struct Game {
     // the player only ever sees winnable openings. Picks a random pool seed using
     // its own entropy source (the chosen seed is then reproduced deterministically).
     void dealWinnable();
+    static bool inPool(uint32_t seed);
 
     // Re-deal the exact opening produced by `s` (records it in seed/hasSeed).
     void dealSeeded(uint32_t s);
@@ -63,6 +81,15 @@ struct Game {
     // Draw up to three cards from the stock to the waste (single pass). Unlocks
     // the free cell once the stock is exhausted. Returns how many were drawn.
     int draw3();
+
+    // The ordered run available for pickup, empty for an invalid source.
+    // The view lasts until the board changes.
+    std::span<const Card> movable(Pile from, int count = 1) const;
+
+    // Apply one action, leaving the board intact on rejection. The card's
+    // suit determines the foundation. Automatic follow-ups are separate.
+    bool apply(Move move);
+    std::optional<Move> nextAuto() const;
 
     bool won() const;
 

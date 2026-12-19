@@ -1,11 +1,21 @@
 #include "game.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <limits>
 #include <random>
 #include <sstream>
 
 #include "pool_data.h"  // embedded bitmap of proven-winnable seeds
+
+std::optional<uint32_t> parseSeed(std::string_view text) {
+    if (text.empty()) return std::nullopt;
+    uint32_t seed;
+    const char* end = text.data() + text.size();
+    auto [ptr, error] = std::from_chars(text.data(), end, seed);
+    if (error != std::errc{} || ptr != end) return std::nullopt;
+    return seed;
+}
 
 Game::Game() {
     rng.seed(std::random_device{}());
@@ -13,6 +23,8 @@ Game::Game() {
 }
 
 void Game::deal() {
+    hasSeed = false;
+    seed = 0;
     std::vector<Card> deck;
     deck.reserve(52);
     for (int s = 0; s < 4; ++s)
@@ -50,6 +62,10 @@ void Game::deal() {
     while (idx < 52) stock.push_back(deck[idx++]);
 }
 
+bool Game::inPool(uint32_t seed) {
+    return seed < kWinnablePoolBits && ((kWinnablePool[seed >> 3] >> (seed & 7)) & 1u);
+}
+
 void Game::dealWinnable() {
     // Pool entries are seed values in [0, kWinnablePoolBits); a set bit means the
     // solver proved that seed's deal winnable. We only randomize *which* entry to
@@ -64,13 +80,10 @@ void Game::dealWinnable() {
         return x;
     }();
 
-    auto isWinnable = [](uint32_t i) -> bool {
-        return (kWinnablePool[i >> 3] >> (i & 7)) & 1u;
-    };
     uint32_t seed;
     do {
         seed = (uint32_t)picker.bounded(kWinnablePoolBits);
-    } while (!isWinnable(seed));
+    } while (!inPool(seed));
 
     dealSeeded(seed);
 }
@@ -90,6 +103,58 @@ int Game::draw3() {
     }
     if (stock.empty()) freecellUnlocked = true;
     return n;
+}
+
+std::span<const Card> Game::movable(Pile from, int count) const {
+    if (count < 1) return {};
+    switch (from.kind) {
+        case PileKind::Tableau:
+            if (from.col < 0 || from.col >= (int)tableau.size()) return {};
+            if (!grabbable(from.col, (int)tableau[from.col].size() - count)) return {};
+            return std::span{tableau[from.col]}.last(count);
+        case PileKind::Waste:
+            if (count != 1 || waste.empty()) return {};
+            return {&waste.back(), 1};
+        case PileKind::FreeCell:
+            if (count != 1 || !freecellUnlocked || !freecell) return {};
+            return {&*freecell, 1};
+        default:
+            return {};
+    }
+}
+
+bool Game::apply(Move move) {
+    const auto [from, to, count] = move;
+    if (from.kind == PileKind::Stock)
+        return to.kind == PileKind::Waste && count == 1 && !stock.empty() && draw3() > 0;
+
+    auto cards = movable(from, count);
+    if (cards.empty()) return false;
+    const Card first = cards.front();
+    switch (to.kind) {
+        case PileKind::Tableau:
+            if (to.col < 0 || to.col >= (int)tableau.size() || from == to ||
+                !canDropOnColumn(first, to.col)) return false;
+            tableau[to.col].insert(tableau[to.col].end(), cards.begin(), cards.end());
+            break;
+        case PileKind::FreeCell:
+            if (count != 1 || !freecellUnlocked || freecell) return false;
+            freecell = first;
+            break;
+        case PileKind::Foundation:
+            if (count != 1 || !foundationReady(first)) return false;
+            foundation[(int)first.suit] = first.rank;
+            break;
+        default:
+            return false;
+    }
+    if (from.kind == PileKind::FreeCell) {
+        freecell.reset();
+    } else {
+        auto& source = from.kind == PileKind::Waste ? waste : tableau[from.col];
+        source.resize(source.size() - count);
+    }
+    return true;
 }
 
 bool Game::won() const {
@@ -209,12 +274,10 @@ bool Game::deserialize(const std::string& s) {
 
     // Optional trailer (absent in saves written before restart existed): the
     // seed this deal came from, so Restart can reproduce the opening.
-    unsigned long sd = 0;
-    hasSeed = false;
-    if ((in >> tag) && tag == "R" && (in >> sd)) {
-        seed = (uint32_t)sd;
-        hasSeed = true;
-    }
+    std::string value;
+    auto saved = (in >> tag >> value && tag == "R") ? parseSeed(value) : std::nullopt;
+    hasSeed = saved.has_value();
+    seed = saved.value_or(0);
     return true;
 }
 
@@ -226,5 +289,10 @@ std::optional<AutoSource> Game::findAutoMove() const {
         return AutoSource{PileKind::Waste, -1, waste.back()};
     if (freecell && autoEligible(*freecell))
         return AutoSource{PileKind::FreeCell, -1, *freecell};
+    return std::nullopt;
+}
+
+std::optional<Move> Game::nextAuto() const {
+    if (auto src = findAutoMove()) return Move{{src->kind, src->col}, {PileKind::Foundation}};
     return std::nullopt;
 }

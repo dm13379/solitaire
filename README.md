@@ -22,25 +22,57 @@ See [docs/sawayama-solitaire.md](docs/sawayama-solitaire.md) for the full rules.
   reset. When the stock runs out, that slot becomes a single **free cell**.
 - Cards advance to the foundations automatically (a conservative auto-mover);
   **double-click** a card to force it up.
-- **RE-DEAL** starts a new (always winnable) game at any time; **RESTART** replays
-  the current deal from its opening. The speaker icon toggles sound, and **?** brings
-  up the tutorial (shown once on a first run). Lifetime wins are shown top-right and
-  persisted.
-- Keyboard: `R` re-deal, `S` restart, `M` mute, `H` (or `?`) tutorial, `Esc` quit.
+- **Re-deal** (`R`) picks a new winnable deal. **Restart** (`S`) replays the
+  current deal from its opening.
+- The speaker (`M`) toggles sound. **?** (`H` or `?`) opens the first-run tutorial.
+  The top-right counter tracks lifetime wins. Press `Esc` on the board to quit.
+
+## Watch a solution
+
+Choose **Resolve** once the cards settle to search from your current position.
+For a solution from the opening, choose **Restart → Resolve**. You can do this
+while the opening cards are still being dealt. The solver uses the hidden
+stock order, so it can plan around cards you haven't seen yet.
+
+- **Solution ready** means the game replayed each move and verified a win.
+  Playback starts paused. Use **Play** or **Pause** (`Space`) and change speed
+  with **-** and **+** (`←` and `→`) between 0.5x, 1x and 2x. Each automatic
+  foundation move plays out individually after the decision that triggered it.
+- **No solution** means no win is possible from this position. The original
+  deal may still be winnable.
+- **Result unknown** means the search reached its limit without deciding
+  whether a win is possible.
+
+Choose **Cancel** during search or **Exit** during playback, or press `Esc`
+in either case. Your saved game and lifetime wins stay unchanged, even if
+you watch through to the end.
+
+## Share a deal
+
+Open **Seed** and choose **Copy** to share just the current deal's number.
+It recreates the starting columns and the full stock order on desktop and
+web. The seed contains no move history or saved progress. Older saves
+without a recorded seed still let you enter a new one.
+
+Type a decimal number from `0` to `4294967295` using the keyboard or on-screen
+keypad, or choose **Paste**. Choose **Deal** (`Enter`) to start that opening.
+For seeds outside the verified pool, the game warns that the deal may have
+no solution. Choose **Deal anyway** (`Enter` again) to confirm. **Cancel**
+(`Esc`) keeps your current game. Browser clipboard access depends on permissions
+and a secure context. You can always read and type the number manually.
 
 ## Winnable deals
 
-Every deal the game presents is **guaranteed solvable**. Roughly a quarter of
-random Sawayama layouts are unwinnable from the start, which isn't much fun, so
-deals are drawn from a pre-computed pool of seeds that an exhaustive solver proved
-winnable (`src/pool_data.h`, a compact bitmap). The deal RNG is
+Every **random deal** starts from a seed in a precomputed pool of proven
+winnable openings (`src/pool_data.h`, a compact bitmap). The deal RNG is
 **xoshiro256\*\*** seeded via splitmix64 with an integer-only Fisher–Yates
 shuffle, so a given seed reproduces a byte-identical deal on every platform — which
 is exactly what lets a seed proven winnable by the native solver reproduce that
 same winnable deal in the wasm build.
 
-The solver (`tools/solver.cpp`, native-only, built alongside the game) doubles as a
-Monte-Carlo winnability estimator. To regenerate the pool:
+The native and web games share the search in `src/solver.cpp`. The native
+command-line tool (`tools/solver.cpp`) uses the same solver to estimate
+winnability or regenerate the pool.
 
 ```sh
 cmake --build build --target solver
@@ -96,6 +128,25 @@ Actions tab (`workflow_dispatch`). Any existing `gh-pages` `CNAME` is preserved.
 
 This copies the seven deployable files (including the stamped `sw.js`) into the
 prefix; all asset paths are relative, so subdirectory hosting works too.
+
+## Tests and experiments
+
+After both builds, run the four CTest programs for game rules, moves, search
+and playback. The WebAssembly tests run under Node.js.
+
+```sh
+ctest --test-dir build -C Release --output-on-failure
+ctest --test-dir build-web -C Release --output-on-failure
+```
+
+The experiments build on demand with
+`cmake --build build --target search_experiment playback_experiment dealcheck`.
+Use `build-web` for WebAssembly. Each report includes inputs, reproduction
+steps and measurements.
+
+- [Path reconstruction and search responsiveness](docs/search-experiment.md)
+- [Automatic moves, pause and playback speed](docs/playback-experiment.md)
+- [Full native and WebAssembly deal comparison](docs/dealing-experiment.md)
 
 ## Licenses
 

@@ -155,11 +155,13 @@ static void computeWaste(Layout& L, float availWasteW, int count) {
     L.wastePerRow = std::max(1, perRow);
 }
 
-static Layout layoutCore(float w, float h, int wasteCount) {
+static Layout layoutCore(float w, float h, int wasteCount, bool resolving, int tallest) {
     Layout L;
     L.vertical = h > w;
     const float margin = std::max(8.0f, std::min(w, h) * 0.02f);
 
+    // Leave room for the longest moving run, including its landing column.
+    const float tableauH = 1.0f + 0.30f * (std::max(7, tallest) - 1);
     // A tableau fan offset of at least ~0.30*cardH keeps each buried card's
     // corner index readable; cap it so short stacks don't spread too far.
     auto fanForHeight = [](float cardH, float availH) {
@@ -168,25 +170,26 @@ static Layout layoutCore(float w, float h, int wasteCount) {
 
     if (L.vertical) {
         const float gap = std::max(4.0f, w * 0.012f);
-        L.cardW = (w - 2 * margin - 6 * gap) / 7.0f;
+        const float widthBound = (w - 2 * margin - 6 * gap) / 7.0f;
+        const float btnH = std::max(28.0f, widthBound * 0.58f);
+        const float innerW = w - 2 * margin;
+        L.resolvePanel = {margin, margin, innerW, std::max(94.0f, btnH * 3.5f)};
+        const float headerH = resolving ? L.resolvePanel.h + gap : 2 * (btnH + gap);
+        const float deckExtent = 8.0f * std::max(1.0f, widthBound * 0.028f);
+        const float boardH = h - 2 * margin - headerH - deckExtent - 2.2f * gap;
+        L.cardW = std::min(widthBound, boardH / (kCardAspect * (1 + kWasteBand + tableauH)));
         L.cardH = L.cardW * kCardAspect;
         L.uiTextPx = std::max(12.0f, L.cardH * 0.32f);
 
-        const float winsH = L.uiTextPx;
-        const float btnH = std::max(22.0f, L.cardH * 0.34f);
-        const float headerH = winsH + gap + btnH + gap;
-
-        L.winsAnchor = SDL_FRect{w - margin, margin, 0, 0};
-        const float btnTop = margin + winsH + gap;
-        // Button row, right-aligned: [?][mute][Restart][Re-deal]. Both labels are the
-        // same length, so one width serves both; clamp so the pair plus the two
-        // square icon buttons always fits inside the margins on narrow screens.
-        const float btnW = std::max(
-            btnH, std::min(L.cardW * 1.6f, (w - 2 * margin - 2 * btnH - 3 * gap) * 0.5f));
-        L.redealBtn = SDL_FRect{w - margin - btnW, btnTop, btnW, btnH};
-        L.restartBtn = SDL_FRect{L.redealBtn.x - gap - btnW, btnTop, btnW, btnH};
-        L.muteBtn = SDL_FRect{L.restartBtn.x - gap - btnH, btnTop, btnH, btnH};
-        L.helpBtn = SDL_FRect{L.muteBtn.x - gap - btnH, btnTop, btnH, btnH};
+        L.helpBtn = {margin, margin, btnH, btnH};
+        L.muteBtn = {margin + btnH + gap, margin, btnH, btnH};
+        L.seedBtn = {margin + 2 * (btnH + gap), margin, innerW * 0.23f, btnH};
+        L.winsAnchor = {w - margin, margin + (btnH - L.uiTextPx * 0.62f) * 0.5f, 0, 0};
+        const float btnW = (innerW - 2 * gap) / 3;
+        const float btnTop = margin + btnH + gap;
+        L.restartBtn = {margin, btnTop, btnW, btnH};
+        L.redealBtn = {margin + btnW + gap, btnTop, btnW, btnH};
+        L.resolveBtn = {w - margin - btnW, btnTop, btnW, btnH};
 
         // Row A: stock (left) + foundations (right), arranged horizontally on top.
         const float rowA = margin + headerH;
@@ -198,20 +201,21 @@ static Layout layoutCore(float w, float h, int wasteCount) {
 
         // Row B: the waste gets its own full-width band to spill/wrap across,
         // placed below the stock's rendered thickness so it never overlaps.
-        const float deckExtent = 8.0f * std::max(1.0f, L.cardW * 0.028f);
         const float rowB = rowA + L.cardH + deckExtent + gap;
         L.waste = SDL_FRect{margin, rowB, L.cardW, L.cardH};
         computeWaste(L, w - 2 * margin, wasteCount);
 
         const float tabTop = rowB + L.cardH * kWasteBand + gap * 1.2f;
+        const float stride = (innerW - L.cardW) / 6;
         for (int col = 0; col < 7; ++col)
-            L.tableau[col] = SDL_FRect{margin + col * (L.cardW + gap), tabTop, L.cardW, L.cardH};
+            L.tableau[col] = SDL_FRect{margin + col * stride, tabTop, L.cardW, L.cardH};
         L.fanY = fanForHeight(L.cardH, h - tabTop - margin);
     } else {
         // Horizontal: foundations stacked on the left. Cards are sized smaller so
         // tableau fans stay readable, and the waste spills along the top row.
         const float widthBound = (w - 3 * margin) / 10.5f;
-        const float colFanBound = (h - 2 * margin) / 8.3f;  // room for a ~12-card fan + waste band
+        const float colFanBound = (h - 2 * margin) /
+                                  std::max(8.3f, kCardAspect * (kWasteBand + 0.10f + tableauH));
         L.cardW = std::min(widthBound, colFanBound);
         L.cardH = L.cardW * kCardAspect;
         L.uiTextPx = std::max(12.0f, L.cardH * 0.32f);
@@ -227,24 +231,23 @@ static Layout layoutCore(float w, float h, int wasteCount) {
             L.foundations[i] = SDL_FRect{margin, fTop + i * (L.cardH + fgap), L.cardW, L.cardH};
 
         // Wins counter + buttons cluster, top-right.
-        const float winsH = L.uiTextPx;
-        const float btnH = std::max(22.0f, L.cardH * 0.30f);
-        const float bgap = margin * 0.6f;
-        const float btnW = L.cardW * 1.6f;  // same width for Restart and Re-deal
-        L.winsAnchor = SDL_FRect{w - margin, margin, 0, 0};
-        // Here width is what the waste band competes for, so the buttons stack
-        // (Restart over Re-deal) instead of spreading into a row; vertical space
-        // beside the foundations is free.
-        const float btnTop = margin + winsH + bgap;
-        L.restartBtn = SDL_FRect{w - margin - btnW, btnTop, btnW, btnH};
-        L.redealBtn = SDL_FRect{w - margin - btnW, btnTop + btnH + bgap, btnW, btnH};
-        L.muteBtn = SDL_FRect{L.redealBtn.x - bgap - btnH, L.redealBtn.y, btnH, btnH};
-        // [?] completes the 2x2 grid above the mute square, so the cluster keeps its
-        // width -- clusterW below bounds the waste fan and must not grow.
-        L.helpBtn = SDL_FRect{L.muteBtn.x, L.restartBtn.y, btnH, btnH};
-        // Reserve room for the wins text (~10 chars) and the widest button row.
-        const float clusterW = std::max(btnW + btnH + bgap, 10.0f * L.uiTextPx * 0.62f);
+        const float btnH = L.cardH * 0.42f;
+        const float bgap = L.cardH * 0.11f;
+        // On wide screens give the panel more room, retaining enough width
+        // for even a full waste to fit into two rows.
+        const float clusterW = resolving ? std::min(5.0f * L.cardW, w - 3 * margin - 6.7f * L.cardW)
+                                         : 3.6f * L.cardW;
         const float clusterLeft = w - margin - clusterW;
+        L.resolvePanel = {clusterLeft, margin, clusterW, L.cardH * kWasteBand};
+        L.helpBtn = {clusterLeft, margin, btnH, btnH};
+        L.muteBtn = {clusterLeft + btnH + bgap, margin, btnH, btnH};
+        L.winsAnchor = {w - margin, margin + (btnH - L.uiTextPx * 0.62f) * 0.5f, 0, 0};
+        const float btnTop = margin + btnH + bgap;
+        const float btnW = (clusterW - bgap) * 0.5f;
+        L.restartBtn = {clusterLeft, btnTop, btnW, btnH};
+        L.redealBtn = {w - margin - btnW, btnTop, btnW, btnH};
+        L.seedBtn = {clusterLeft, btnTop + btnH + bgap, btnW, btnH};
+        L.resolveBtn = {w - margin - btnW, btnTop + btnH + bgap, btnW, btnH};
 
         const float rightX = margin + L.cardW + bigPad;
         L.stock = SDL_FRect{rightX, margin, L.cardW, L.cardH};
@@ -321,6 +324,9 @@ static void offsetLayout(Layout& L, float dx, float dy) {
     for (auto& t : L.tableau) sh(t);
     sh(L.redealBtn);
     sh(L.restartBtn);
+    sh(L.resolveBtn);
+    sh(L.seedBtn);
+    sh(L.resolvePanel);
     sh(L.muteBtn);
     sh(L.helpBtn);
     sh(L.tutPanel);
@@ -335,7 +341,7 @@ static void offsetLayout(Layout& L, float dx, float dy) {
     sh(L.versionAnchor);
 }
 
-Layout computeLayout(float w, float h, int wasteCount) {
+Layout computeLayout(float w, float h, int wasteCount, bool resolving, int tallest) {
     // Inset the playfield by the platform safe area (iOS status bar / home
     // indicator when launched as a standalone PWA). The background still fills
     // the whole canvas; only the content is inset. Zero everywhere else.
@@ -346,7 +352,7 @@ Layout computeLayout(float w, float h, int wasteCount) {
     insL = (float)sai_inset("--sai-left");
     insR = (float)sai_inset("--sai-right");
 #endif
-    Layout L = layoutCore(w - insL - insR, h - insT - insB, wasteCount);
+    Layout L = layoutCore(w - insL - insR, h - insT - insB, wasteCount, resolving, tallest);
     if (insL != 0 || insT != 0) offsetLayout(L, insL, insT);
     return L;
 }
@@ -601,6 +607,16 @@ void Renderer::drawSlot(SDL_FRect rc, bool freecell) {
 
 void Renderer::drawText(float x, float y, float px, SDL_FColor c, const char* str) {
     if (font_) font_->draw(x, y, px, c, str);
+}
+
+void Renderer::drawButton(const SDL_FRect& rc, float px, const char* label, bool enabled) {
+    fillRoundedRect(rc, rc.h * 0.25f, rgba(34, 120, 92, enabled ? 255 : 110));
+    px = std::min(px, rc.h * 0.84f);
+    const float maxW = rc.w * 0.84f;
+    const float width = textWidth(px, label);
+    if (width > maxW) px *= maxW / width;
+    drawText(rc.x + (rc.w - textWidth(px, label)) * 0.5f, rc.y + (rc.h - textHeight(px)) * 0.5f, px,
+             rgba(240, 248, 244, enabled ? 255 : 110), label);
 }
 
 float Renderer::textWidth(float px, const char* str) const {

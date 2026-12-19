@@ -5,10 +5,23 @@
 
 #include <SDL3/SDL.h>
 
+#include <algorithm>
 #include <string>
 #include <vector>
 
 #include "game.hpp"
+
+inline constexpr float kDealStagger = 0.035f;  // delay between successive dealt cards
+inline constexpr float kDealDur = 0.16f;       // flight time of one dealt card
+
+inline float smoothstep(float t) {
+    t = std::clamp(t, 0.0f, 1.0f);
+    return t * t * (3.0f - 2.0f * t);
+}
+inline float lerp(float a, float b, float t) { return a + (b - a) * t; }
+inline bool inRect(float x, float y, const SDL_FRect& r) {
+    return x >= r.x && x < r.x + r.w && y >= r.y && y < r.y + r.h;
+}
 
 struct Layout {
     bool vertical = false;
@@ -25,6 +38,9 @@ struct Layout {
 
     SDL_FRect redealBtn{};
     SDL_FRect restartBtn{};  // replays the current deal from its opening
+    SDL_FRect resolveBtn{};
+    SDL_FRect seedBtn{};
+    SDL_FRect resolvePanel{};  // occupies the controls' space while watching
     SDL_FRect muteBtn{};
     SDL_FRect helpBtn{};  // "?" square, same size as muteBtn: opens the tutorial
 
@@ -43,7 +59,7 @@ struct Layout {
     float uiTextPx = 16.0f;     // UI text pixel height
 };
 
-Layout computeLayout(float w, float h, int wasteCount);
+Layout computeLayout(float w, float h, int wasteCount, bool resolving = false, int tallest = 7);
 
 // Rect of the card at depth `i` (0 = bottom) in tableau column `col`.
 SDL_FRect tableauCardRect(const Layout& L, int col, int i);
@@ -86,6 +102,7 @@ public:
     std::vector<std::string> wrapText(float px, float maxW, const char* str) const;
 
     void drawSpeaker(SDL_FRect rc, bool muted, SDL_FColor c);
+    void drawButton(const SDL_FRect& rc, float px, const char* label, bool enabled = true);
 
     SDL_Renderer* sdl() const { return r_; }
 
